@@ -71,14 +71,17 @@
   (should (= (/ -1.0 0.0) (/ 1.0 (msgpack-read-from-string (unibyte-string #xca #x80 0 0 0)))))
   (should (= (/ 1.0 0.0) (msgpack-read-from-string (unibyte-string #xca #x7f #x80 0 0))))
   (should (= (/ -1.0 0.0) (msgpack-read-from-string (unibyte-string #xca #xff #x80 0 0))))
-  (should (isnan (msgpack-read-from-string (unibyte-string #xca #x7f #xc0 0 0))))
+  ;; /\= rather than `isnan', which only exists since Emacs 27.1
+  (should (/= (msgpack-read-from-string (unibyte-string #xca #x7f #xc0 0 0))
+              (msgpack-read-from-string (unibyte-string #xca #x7f #xc0 0 0))))
   ;; double
   (should (= 0.15625 (msgpack-read-from-string (unibyte-string #xcb #x3f #xc4 #x00 #x00 #x00 #x00 #x00 #x00))))
   (should (= (/ 1.0 0.0) (/ 1.0 (msgpack-read-from-string (unibyte-string #xcb 0 0 0 0 0 0 0 0)))))
   (should (= (/ -1.0 0.0) (/ 1.0 (msgpack-read-from-string (unibyte-string #xcb #x80 0 0 0 0 0 0 0)))))
   (should (= (/ 1.0 0.0) (msgpack-read-from-string (unibyte-string #xcb #x7f #xf0 0 0 0 0 0 0))))
   (should (= (/ -1.0 0.0) (msgpack-read-from-string (unibyte-string #xcb #xff #xf0 0 0 0 0 0 0))))
-  (should (isnan (msgpack-read-from-string (unibyte-string #xcb #x7f #xf8 0 0 0 0 0 0))))
+  (should (/= (msgpack-read-from-string (unibyte-string #xcb #x7f #xf8 0 0 0 0 0 0))
+              (msgpack-read-from-string (unibyte-string #xcb #x7f #xf8 0 0 0 0 0 0))))
   ;; string within [0, 31] bytes
   (should (equal "" (msgpack-read-from-string (unibyte-string #b10100000))))
   (should (equal "hello" (msgpack-read-from-string (unibyte-string #b10100101 ?h ?e ?l ?l ?o))))
@@ -242,11 +245,97 @@
   (should (equal (msgpack-float-to-bytes 1.7) (unibyte-string #x3f #xd9 #x99 #x9a)))
   (should (equal (msgpack-float-to-bytes 123.456) (unibyte-string #x42 #xf6 #xe9 #x79)))
   (should (equal (msgpack-float-to-bytes .9999999) (unibyte-string #x3f #x7f #xff #xfe)))
-  (should (equal (msgpack-bytes-to-hex-string (msgpack-float-to-bytes 3.14)) "4048f5c3")))
+  (should (equal (msgpack-bytes-to-hex-string (msgpack-float-to-bytes 3.14)) "4048f5c3"))
+  ;; zero, signed zero, infinity, and NaN
+  (should (equal (msgpack-float-to-bytes 0.0) (unibyte-string 0 0 0 0)))
+  (should (equal (msgpack-float-to-bytes -0.0) (unibyte-string #x80 0 0 0)))
+  (should (equal (msgpack-float-to-bytes 1.0e+INF) (unibyte-string #x7f #x80 0 0)))
+  (should (equal (msgpack-float-to-bytes -1.0e+INF) (unibyte-string #xff #x80 0 0)))
+  (should (equal (msgpack-float-to-bytes 0.0e+NaN) (unibyte-string #x7f #xc0 0 0)))
+  ;; subnormal and underflow
+  (should (equal (msgpack-float-to-bytes 1.0e-30) (unibyte-string #x0d #xa2 #x42 #x60)))
+  (should (equal (msgpack-float-to-bytes 5.0e-324) (unibyte-string 0 0 0 0)))
+  ;; round-trip: single precision keeps about 6 significant decimal digits
+  (cl-loop repeat 200
+           for f = (+ (- (random 1000000) 500000)
+                      (/ (random 1000000) 1000000.0))
+           do (should (< (/ (abs (- (msgpack-decode (msgpack-encode f)) f))
+                            (max (abs f) 1.0e-30))
+                         1.0e-6))))
+
+(ert-deftest msgpack-bytes-to-float ()
+  (should (equal (msgpack-bytes-to-float (unibyte-string #x3e #x20 #x00 #x00)) 0.15625))
+  ;; infinity, NaN, signed zero, and subnormal
+  (should (= (msgpack-bytes-to-float (unibyte-string #x7f #x80 0 0)) 1.0e+INF))
+  (should (= (msgpack-bytes-to-float (unibyte-string #xff #x80 0 0)) -1.0e+INF))
+  (should (/= (msgpack-bytes-to-float (unibyte-string #x7f #xc0 0 0))
+              (msgpack-bytes-to-float (unibyte-string #x7f #xc0 0 0))))
+  (should (equal (msgpack-bytes-to-float (unibyte-string #x80 0 0 0)) -0.0))
+  (should (= (msgpack-bytes-to-float (unibyte-string 0 #x80 0 0)) 1.1754943508222875e-38))
+  ;; round-trip against the encoder
+  (cl-loop repeat 200
+           for f = (+ (- (random 1000000) 500000)
+                      (/ (random 1000000) 1000000.0))
+           do (should (= (msgpack-bytes-to-float (msgpack-float-to-bytes f))
+                         (msgpack-decode (msgpack-encode f))))))
+
+(ert-deftest msgpack-bytes-to-double ()
+  (should (equal (msgpack-bytes-to-double (msgpack-double-to-bytes 1.1)) 1.1))
+  (should (= (msgpack-bytes-to-double (unibyte-string #x7f #xf0 0 0 0 0 0 0)) 1.0e+INF))
+  (should (/= (msgpack-bytes-to-double (unibyte-string #x7f #xf8 0 0 0 0 0 0))
+              (msgpack-bytes-to-double (unibyte-string #x7f #xf8 0 0 0 0 0 0))))
+  (should (equal (msgpack-bytes-to-double (unibyte-string #x80 0 0 0 0 0 0 0)) -0.0))
+  (should (= (msgpack-bytes-to-double (unibyte-string 0 0 0 0 0 0 0 1)) 5.0e-324))
+  ;; round-trip against the encoder
+  (cl-loop repeat 200
+           for f = (+ (- (random 1000000) 500000)
+                      (/ (random 1000000) 1000000.0))
+           do (should (= (msgpack-bytes-to-double (msgpack-double-to-bytes f)) f))))
+
+(ert-deftest msgpack-double-to-bytes ()
+  (should (equal (msgpack-double-to-bytes 1.0)
+                 (unibyte-string #x3f #xf0 0 0 0 0 0 0)))
+  (should (equal (msgpack-double-to-bytes 1.5)
+                 (unibyte-string #x3f #xf8 0 0 0 0 0 0)))
+  (should (equal (msgpack-double-to-bytes 1.1)
+                 (unibyte-string #x3f #xf1 #x99 #x99 #x99 #x99 #x99 #x9a)))
+  (should (equal (msgpack-double-to-bytes -1.1)
+                 (unibyte-string #xbf #xf1 #x99 #x99 #x99 #x99 #x99 #x9a)))
+  (should (equal (msgpack-double-to-bytes -0.0)
+                 (unibyte-string #x80 0 0 0 0 0 0 0)))
+  (should (equal (msgpack-double-to-bytes 1.0e+INF)
+                 (unibyte-string #x7f #xf0 0 0 0 0 0 0)))
+  (should (equal (msgpack-double-to-bytes 0.0e+NaN)
+                 (unibyte-string #x7f #xf8 0 0 0 0 0 0)))
+  (should (equal (msgpack-double-to-bytes 5.0e-324)
+                 (unibyte-string 0 0 0 0 0 0 0 1))))
+
+(ert-deftest msgpack-encode-float ()
+  ;; default is lossy float32
+  (should (equal (msgpack-encode 1.1) (unibyte-string #xca #x3f #x8c #xcc #xcd)))
+  ;; float64 is lossless
+  (let ((msgpack-float-type 'float64))
+    (should (equal (msgpack-encode 1.1)
+                   (unibyte-string #xcb #x3f #xf1 #x99 #x99 #x99 #x99 #x99 #x9a)))
+    (should (equal (msgpack-decode (msgpack-encode 1.1)) 1.1))
+    (should (equal (msgpack-decode (msgpack-encode 3.14)) 3.14))
+    (should (equal (msgpack-decode (msgpack-encode 1.0e-300)) 1.0e-300))
+    (should (equal (msgpack-decode (msgpack-encode 1.0e+300)) 1.0e+300))
+    (should (equal (msgpack-decode (msgpack-encode -0.0)) -0.0))
+    (should (equal (msgpack-decode (msgpack-encode 1.0e+INF)) 1.0e+INF))
+    (should (/= (msgpack-decode (msgpack-encode 0.0e+NaN))
+                (msgpack-decode (msgpack-encode 0.0e+NaN))))
+    ;; nested inside containers
+    (should (equal (msgpack-decode (msgpack-encode (vector 1.1 2.2))
+                                   :array-type 'vector)
+                   (vector 1.1 2.2)))))
 
 (ert-deftest msgpack-encode-array ()
   (should (equal (msgpack-encode-array ()) (unibyte-string #x90)))
-  (should (equal (msgpack-encode-array '(1 2 3)) (unibyte-string #b10010011 1 2 3))))
+  (should (equal (msgpack-encode-array '(1 2 3)) (unibyte-string #b10010011 1 2 3)))
+  ;; nested containers
+  (should (equal (msgpack-encode-array (list (list 1 "a") (vector (msgpack-array-make nil))))
+                 (msgpack-concat #x92 #x92 1 #xa1 "a" #x91 #x90))))
 
 (ert-deftest msgpack-encode-alist ()
   (should (equal (msgpack-encode-alist ()) (unibyte-string #x80)))
@@ -279,6 +368,9 @@
   (should (equal (msgpack-bytes-to-hex-string (msgpack-encode :msgpack-false)) "c2"))
   (should (equal (msgpack-bytes-to-hex-string (msgpack-encode t)) "c3"))
   (should (equal (msgpack-encode t) (unibyte-string #xc3)))
+  ;; floats encode as floats, including zero (sign preserved for -0.0)
+  (should (equal (msgpack-encode 0.0) (unibyte-string #xca 0 0 0 0)))
+  (should (equal (msgpack-encode -0.0) (unibyte-string #xca #x80 0 0 0)))
   (should (equal (msgpack-encode '(("compact" . t) ("schema" . 0)))
                  (msgpack-concat #x82 #xa7 "compact" #xc3 #xa6 "schema" 0)))
   (should (equal (msgpack-encode #s(hash-table test equal size 2 data (compact t schema 0)))
@@ -297,6 +389,7 @@
 
 (ert-deftest msgpack-try-read ()
   (should (progn (msgpack-try-read-from-string "\xa5hello") t))
+  (should-error (msgpack-try-read-from-string "\xc1") :type 'error)
   (should-error (msgpack-try-read-from-string "\xa5hell") :type 'end-of-buffer)
   (should-error (msgpack-try-read-from-string
                  (msgpack-concat
@@ -376,6 +469,7 @@
 
   ;; $ gdate +%s:%N
   ;; 1584216254:357957000
+  ;; bits 0-29 hold the nanoseconds, 30-63 the seconds
   (let ((seconds 1584216254)
         (nanoseconds 357957000))
     (pcase-exhaustive (msgpack-read-from-string
@@ -385,6 +479,20 @@
                          (nconc
                           (msgpack-list-pad-left (msgpack-unsigned-to-bits nanoseconds) 30 0)
                           (msgpack-list-pad-left (msgpack-unsigned-to-bits seconds) 34 0)))))
+      (`(,high ,low ,micro ,pico)
+       (should (= seconds (+ (* high (expt 2 16)) low)))
+       (should (= nanoseconds (+ (* 1000 micro) pico))))))
+  ;; equivalent arithmetic construction of the timestamp64 payload,
+  ;; from the same 32-bit halves the decoder reads
+  (let ((seconds 1584216254)
+        (nanoseconds 357957000))
+    (pcase-exhaustive (msgpack-read-from-string
+                       (msgpack-concat
+                        #xd7 -1
+                        (msgpack-unsigned-to-bytes
+                         (logior (ash nanoseconds 2) (ash seconds -32)) 4)
+                        (msgpack-unsigned-to-bytes
+                         (logand seconds #xffffffff) 4)))
       (`(,high ,low ,micro ,pico)
        (should (= seconds (+ (* high (expt 2 16)) low)))
        (should (= nanoseconds (+ (* 1000 micro) pico))))))

@@ -6,7 +6,7 @@
 ;; Homepage: https://github.com/xuchunyang/msgpack.el
 ;; Package-Requires: ((emacs "25.1"))
 ;; Keywords: lisp
-;; Version: 0.1.1
+;; Version: 0.2.0
 
 ;; This program is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
@@ -29,7 +29,6 @@
 
 (require 'json)                         ; `json-alist-p'
 (require 'cl-lib)
-(require 'seq)                          ; `seq-partition'
 
 (defgroup msgpack nil
   "MessagePack encoder and decoder."
@@ -87,6 +86,13 @@ Must be either `string' for the historical raw unibyte string behavior or
 `msgpack-bin' for a lossless wrapper."
   :type '(choice (const string) (const msgpack-bin)))
 
+(defcustom msgpack-float-type 'float32
+  "Precision to encode floats with.
+Must be `float32' (the historical default, lossy) or `float64' for
+lossless encoding.  Consider let-binding this around your call to
+`msgpack-encode' instead of `setq'ing it."
+  :type '(choice (const float32) (const float64)))
+
 (defvar msgpack--read-false nil
   "Dynamically bound value used when reading MessagePack false.")
 
@@ -100,19 +106,6 @@ Must be either `string' for the historical raw unibyte string behavior or
   (let ((op (point)))
     (forward-char amt)
     (buffer-substring-no-properties op (point))))
-
-(defun msgpack-byte-to-bits (byte)
-  "Convert 1 BYTE to a list of 8 bits."
-  (cl-loop for i from 7 downto 0
-           collect (if (= (logand byte (expt 2 i)) 0)
-                       0
-                     1)))
-
-(defun msgpack-bits-to-unsigned (bits)
-  "Convert BITS to unsigned."
-  (cl-loop for i from (1- (length bits)) downto 0
-           for b in bits
-           sum (* b (expt 2 i))))
 
 (defun msgpack-bytes-to-unsigned (bytes)
   "Convert BYTES to unsigned int."
@@ -140,40 +133,41 @@ Must be either `string' for the historical raw unibyte string behavior or
   "Convert BYTE to signed int."
   (if (< byte 128) byte (- byte 256)))
 
-(defun msgpack-bytes-to-bits (bytes)
-  "Convert BYTES to bits."
-  (cl-mapcan #'msgpack-byte-to-bits bytes))
-
-(defun msgpack--bytes-to-ieee-float (bytes exponent-bits fraction-bits bias)
-  "Convert IEEE 754 BYTES to a floating-point number.
-EXPONENT-BITS, FRACTION-BITS, and BIAS describe the float format."
-  (let* ((bits (msgpack-bytes-to-bits bytes))
-         (sign (if (zerop (car bits)) 1.0 -1.0))
-         (exponent-end (1+ exponent-bits))
-         (exponent (msgpack-bits-to-unsigned (cl-subseq bits 1 exponent-end)))
-         (max-exponent (1- (expt 2 exponent-bits)))
-         (fraction (msgpack-bits-to-unsigned (cl-subseq bits exponent-end))))
+(defun msgpack-bytes-to-float (bytes)
+  "Convert BYTES (4 bytes, IEEE 754 single precision) to a float."
+  (let* ((b0 (aref bytes 0))
+         (b1 (aref bytes 1))
+         (sign (if (zerop (logand b0 #x80)) 1.0 -1.0))
+         (biased (+ (* (logand b0 #x7f) 2) (ash b1 -7)))
+         (fraction (+ (* (logand b1 #x7f) #x10000)
+                      (msgpack-bytes-to-unsigned (substring bytes 2 4)))))
     (cond
-     ((= exponent max-exponent)
-      (if (zerop fraction)
-          (* sign (/ 1.0 0.0))
-        (/ 0.0 0.0)))
-     ((zerop exponent)
+     ((= biased 255) (if (zerop fraction) (* sign (/ 1.0 0.0)) (/ 0.0 0.0)))
+     ((zerop biased)
       (if (zerop fraction)
           (* sign 0.0)
-        (* sign fraction (expt 2.0 (- 1 bias fraction-bits)))))
-     (t
-      (* sign
-         (+ 1.0 (/ (float fraction) (expt 2.0 fraction-bits)))
-         (expt 2.0 (- exponent bias)))))))
-
-(defun msgpack-bytes-to-float (bytes)
-  "Convert BYTES to IEEE 754 float."
-  (msgpack--bytes-to-ieee-float bytes 8 23 127))
+        (* sign (float fraction) (expt 2.0 -149))))
+     (t (* sign
+           (+ 1.0 (/ (float fraction) 8388608.0)) ; 2^23
+           (expt 2.0 (- biased 127)))))))
 
 (defun msgpack-bytes-to-double (bytes)
-  "Convert BYTES to IEEE 754 double."
-  (msgpack--bytes-to-ieee-float bytes 11 52 1023))
+  "Convert BYTES (8 bytes, IEEE 754 double precision) to a float."
+  (let* ((b0 (aref bytes 0))
+         (b1 (aref bytes 1))
+         (sign (if (zerop (logand b0 #x80)) 1.0 -1.0))
+         (biased (+ (* (logand b0 #x7f) 16) (ash b1 -4)))
+         (fraction (+ (* (logand b1 #x0f) #x1000000000000) ; 2^48
+                      (msgpack-bytes-to-unsigned (substring bytes 2 8)))))
+    (cond
+     ((= biased 2047) (if (zerop fraction) (* sign (/ 1.0 0.0)) (/ 0.0 0.0)))
+     ((zerop biased)
+      (if (zerop fraction)
+          (* sign 0.0)
+        (* sign (float fraction) (expt 2.0 -1074))))
+     (t (* sign
+           (+ 1.0 (/ (float fraction) 4503599627370496.0)) ; 2^52
+           (expt 2.0 (- biased 1023)))))))
 
 (defun msgpack-concat (&rest args)
   "Concatenate all the arguments ARGS and make the result a unibyte string."
@@ -271,10 +265,14 @@ using the formula: HIGH * 2**16 + LOW + MICRO * 10**-6 + PICO * 10**-12."
         (data (msgpack-read-bytes data-len)))
     (pcase (list type data-len)
       ('(-1 4) (seconds-to-time (msgpack-bytes-to-unsigned data)))
-      ('(-1 8) (let* ((bits (msgpack-bytes-to-bits data))
-                      (nanoseconds (msgpack-bits-to-unsigned (cl-subseq bits 0 30)))
-                      (seconds (msgpack-bits-to-unsigned (cl-subseq bits 30))))
-                 (msgpack-seconds-to-time seconds nanoseconds)))
+      ('(-1 8) (let* ((hi (msgpack-bytes-to-unsigned (substring data 0 4)))
+                      (lo (msgpack-bytes-to-unsigned (substring data 4 8))))
+                 ;; bits 0-29 hold the nanoseconds, 30-63 the seconds;
+                 ;; split hi/lo to avoid values above 2^32, which do not
+                 ;; fit in fixnums on Emacsen without bignum support
+                 (msgpack-seconds-to-time
+                  (logior (ash (logand hi 3) 32) lo)
+                  (ash hi -2))))
       ('(-1 12) (let ((nanoseconds (msgpack-bytes-to-unsigned (substring data 0 4)))
                       (seconds (msgpack-bytes-to-signed (substring data 4))))
                   (msgpack-seconds-to-time seconds nanoseconds)))
@@ -440,6 +438,16 @@ Usually this is 62, for 32-bit Emacs, it might be 30.")
       (msgpack-signed-to-bytes-fallback integer size)
     (msgpack-unsigned-to-bytes integer size)))
 
+;; Bounds used by the encoders.  On Emacs older than 27.1 the 2^63 and
+;; 2^64 values wrap to 0, so the 64-bit ranges below clamp to the
+;; fixnum range via max/min, matching the pre-bignum behavior.
+(defconst msgpack--2^15 (expt 2 15))
+(defconst msgpack--2^16 (expt 2 16))
+(defconst msgpack--2^31 (expt 2 31))
+(defconst msgpack--2^32 (expt 2 32))
+(defconst msgpack--2^63 (expt 2 63))
+(defconst msgpack--2^64 (expt 2 64))
+
 (defun msgpack-encode-integer (n)
   "Return a MessagePack representation of integer N."
   (cond
@@ -451,39 +459,34 @@ Usually this is 62, for 32-bit Emacs, it might be 30.")
     (unibyte-string #xcc n))
    ((<= 0 n #xffff)
     (concat (unibyte-string #xcd) (msgpack-unsigned-to-bytes n 2)))
-   ;; NOTE #xffffffff or 2^32 overflow for 32-bit platform
    ((<= 0 n #xffffffff)
     (concat (unibyte-string #xce) (msgpack-unsigned-to-bytes n 4)))
-   ((or (and (> (expt 2 64) 0)          ; need Emacs 27.1's bignum
-             (<= 0 n (1- (expt 2 64))))
-        (<= 0 n (max (1- (expt 2 64)) most-positive-fixnum)))
+   ((<= 0 n (max (1- msgpack--2^64) most-positive-fixnum))
     (concat (unibyte-string #xcf) (msgpack-unsigned-to-bytes n 8)))
    ((<= -128 n 127)
     (concat (unibyte-string #xd0) (msgpack-signed-to-bytes n 1)))
-   ((<= (- (expt 2 15)) n (1- (expt 2 15)))
+   ((<= (- msgpack--2^15) n (1- msgpack--2^15))
     (concat (unibyte-string #xd1) (msgpack-signed-to-bytes n 2)))
-   ((<= (- (expt 2 31)) n (1- (expt 2 31)))
+   ((<= (- msgpack--2^31) n (1- msgpack--2^31))
     (concat (unibyte-string #xd2) (msgpack-signed-to-bytes n 4)))
-   ((or (and (> (expt 2 63) 0)          ; need Emacs 27.1's bignum
-             (<= (- (expt 2 63)) n (1- (expt 2 63))))
-        (<= (min most-negative-fixnum (- (expt 2 63)))
-            n
-            (max most-positive-fixnum (1- (expt 2 63)))))
+   ((<= (min (- msgpack--2^63) most-negative-fixnum)
+        n
+        (max (1- msgpack--2^63) most-positive-fixnum))
     (concat (unibyte-string #xd3) (msgpack-signed-to-bytes n 8)))
    (t (error "Should be impossible to reach here: %s" n))))
 
 (defun msgpack-encode-string (string)
   "Return a MessagePack representation of UTF-8 STRING."
-  (let ((n (string-bytes string))
-        (s (encode-coding-string string 'utf-8)))
+  (let* ((s (encode-coding-string string 'utf-8))
+         (n (string-bytes s)))
     (cond
      ((<= n 31)
       (concat (unibyte-string (logior #b10100000 n)) s))
      ((<= n #xff)
       (concat (unibyte-string #xd9) (msgpack-unsigned-to-bytes n 1) s))
-     ((<= n (1- (expt 2 16)))
+     ((<= n (1- msgpack--2^16))
       (concat (unibyte-string #xda) (msgpack-unsigned-to-bytes n 2) s))
-     ((<= n (1- (expt 2 32)))
+     ((<= n (1- msgpack--2^32))
       (concat (unibyte-string #xdb) (msgpack-unsigned-to-bytes n 4) s)))))
 
 (defun msgpack-encode-unibyte-string (string)
@@ -496,7 +499,7 @@ Usually this is 62, for 32-bit Emacs, it might be 30.")
       (concat (unibyte-string #xc4) (msgpack-unsigned-to-bytes n 1) s))
      ((<= n #xffff)
       (concat (unibyte-string #xc5) (msgpack-unsigned-to-bytes n 2) s))
-     ((<= n (1- (expt 2 32)))
+     ((<= n (1- msgpack--2^32))
       (concat (unibyte-string #xc6) (msgpack-unsigned-to-bytes n 4) s)))))
 
 (defun msgpack-unsigned-to-bits (n)
@@ -509,51 +512,6 @@ Usually this is 62, for 32-bit Emacs, it might be 30.")
         (push (- n (* 2 next)) bits)
         (setq n next))
       bits)))
-
-(defun msgpack-split-float (f)
-  "Split float F into integral and fractional parts."
-  (let ((integral (truncate f)))
-    (list integral
-          ;; (- 1.1 1)
-          ;; => 0.10000000000000009
-          ;; https://0.30000000000000004.com/
-          (- f integral))))
-
-(defun msgpack-split-float-the-hard-way (f)
-  "Split float F into integral and fractional parts."
-  (let* ((s (prin1-to-string f))
-         (pos (cl-position ?. s)))
-    (list (car (read-from-string s 0 pos))
-          (car (read-from-string s pos)))))
-
-(defun msgpack-float-to-bits (f limit)
-  "Convert float F to at most LIMIT bits."
-  (let (bits double (n 0))
-    (while (and (not (zerop f)) (< n limit))
-      (setq double (* f 2))
-      (cond
-       ((>= double 1)
-        (push 1 bits)
-        (setq f (1- double)))
-       (t
-        (push 0 bits)
-        (setq f double)))
-      (cl-incf n))
-    (nreverse bits)))
-
-(defun msgpack-float-to-bits-normalize (ibits fbits)
-  "Normalize IBITS and FBITS and return a list of bits."
-  (let* ((index (length ibits))
-         (bits (append ibits fbits))
-         (e (1- (- (length ibits) (cl-position 1 bits)))))
-    (setq index (- index e))
-    (list (cl-subseq bits index) e)))
-
-(defun msgpack-list-pad-right (list len padding)
-  "If LIST is shorter than LEN, pad it with PADDING on the right."
-  (pcase (- len (length list))
-    ((and (pred (< 0)) diff) (append list (make-list diff padding)))
-    (_ list)))
 
 (defun msgpack-list-pad-left (list len padding)
   "If LIST is shorter than LEN, pad it with PADDING on the left."
@@ -573,26 +531,98 @@ Usually this is 62, for 32-bit Emacs, it might be 30.")
   (cl-loop for i from 0 to (1- (length bits)) by 8
            concat (unibyte-string (msgpack-8bits-to-byte (cl-subseq bits i (+ i 8))))))
 
-;; Emacs float uses IEEE 64-bit but we can't access it from Emacs Lisp
-;; XXX File a feature request
+;; Emacs float is IEEE 754 64-bit, but Emacs Lisp offers no way to access
+;; its bits, so sign, exponent, and mantissa are extracted arithmetically.
 (defun msgpack-float-to-bytes (f)
-  "Convert float F to IEEE 32-bit."
-  ;; http://sandbox.mc.edu/~bennet/cs110/flt/dtof.html
-  (pcase-let* ((sign (if (< f 0) 1 0))
-               (f (abs f))
-               (`(,int ,frac) (msgpack-split-float-the-hard-way f))
-               (ibits (msgpack-unsigned-to-bits int))
-               (fbits (msgpack-float-to-bits frac 32)) ; XXX why 32?
-               (`(,bits ,e) (msgpack-float-to-bits-normalize ibits fbits))
-               (too-many (> (length bits) 23))
-               (mantissa (if too-many
-                             (cl-subseq bits 0 23)
-                           (msgpack-list-pad-right bits 23 0)))
-               (exponent (msgpack-list-pad-left (msgpack-unsigned-to-bits (+ e 127)) 8 0)))
-    (let ((bytes (msgpack-bits-to-bytes (append (list sign) exponent mantissa))))
-      (if (and too-many (= 1 (nth 23 bits)))
-          (msgpack-unsigned-to-bytes (1+ (msgpack-bytes-to-unsigned bytes)) 4)
-        bytes))))
+  "Convert float F to IEEE 754 single precision bytes."
+  (let* ((sign (cond ((= f 0.0) (if (= (/ 1.0 f) 1.0e+INF) 0 1))
+                     ((< f 0) 1)
+                     (t 0)))
+         (f (abs f)))
+    (cond
+     ((= f 0.0) (unibyte-string (ash sign 7) 0 0 0))
+     ((/= f f) (unibyte-string (logior (ash sign 7) #x7f) #xc0 0 0))
+     ((= f 1.0e+INF) (unibyte-string (logior (ash sign 7) #x7f) #x80 0 0))
+     (t
+      (let ((e 0))
+        (while (>= f 4294967296.0)          ; 2^32
+          (setq f (/ f 4294967296.0))
+          (setq e (+ e 32)))
+        (while (< f 2.3283064365386963e-10) ; 2^-32
+          (setq f (* f 4294967296.0))
+          (setq e (- e 32)))
+        (while (>= f 2.0)
+          (setq f (* f 0.5))
+          (setq e (1+ e)))
+        (while (< f 1.0)
+          (setq f (* f 2.0))
+          (setq e (1- e)))
+        ;; Now F is in [1, 2) and E is the unbiased exponent.
+        (let (exp-field mantissa)
+          (if (>= e -126)
+              (setq exp-field (+ e 127)
+                    mantissa (round (* (- f 1.0) 8388608.0))) ; 2^23
+            (setq exp-field 0
+                  mantissa (round (* f (expt 2.0 (+ e 149))))))
+          (when (= mantissa 8388608)    ; 2^23, rounded up to the next power of 2
+            (setq mantissa 0)
+            (setq exp-field (if (zerop exp-field) 1 (1+ exp-field))))
+          (if (> exp-field 254)         ; overflow to infinity
+              (unibyte-string (logior (ash sign 7) #x7f) #x80 0 0)
+            (unibyte-string
+             (logior (ash sign 7) (ash exp-field -1))
+             (logior (ash (logand exp-field 1) 7) (ash mantissa -16))
+             (logand (ash mantissa -8) #xff)
+             (logand mantissa #xff)))))))))
+
+(defun msgpack-double-to-bytes (f)
+  "Convert float F to IEEE 754 double precision bytes.
+Needs a fixnum of at least 54 bits (any 64-bit Emacs) or bignum
+support (Emacs 27.1+)."
+  (when (and (< msgpack-emacs-integer-length 54) (< emacs-major-version 27))
+    (error "Encoding float64 requires Emacs 27.1+ or a 64-bit Emacs"))
+  (let* ((sign (cond ((= f 0.0) (if (= (/ 1.0 f) 1.0e+INF) 0 1))
+                     ((< f 0) 1)
+                     (t 0)))
+         (f (abs f)))
+    (cond
+     ((= f 0.0) (unibyte-string (ash sign 7) 0 0 0 0 0 0 0))
+     ((/= f f) (unibyte-string (logior (ash sign 7) #x7f) #xf8 0 0 0 0 0 0))
+     ((= f 1.0e+INF) (unibyte-string (logior (ash sign 7) #x7f) #xf0 0 0 0 0 0 0))
+     (t
+      (let ((e 0))
+        (while (>= f 18446744073709551616.0)  ; 2^64
+          (setq f (/ f 18446744073709551616.0))
+          (setq e (+ e 64)))
+        (while (< f 5.421010862427522e-20)    ; 2^-64
+          (setq f (* f 18446744073709551616.0))
+          (setq e (- e 64)))
+        (while (>= f 9007199254740992.0)      ; 2^53
+          (setq f (* f 0.5))
+          (setq e (1+ e)))
+        (while (< f 4503599627370496.0)       ; 2^52
+          (setq f (* f 2.0))
+          (setq e (1- e)))
+        ;; Now F is an integer-valued float in [2^52, 2^53) and
+        ;; |value| = F * 2^E, i.e. 1.mantissa * 2^(E + 52).
+        (let* ((frac-int (truncate f))
+               (biased (+ e 1075))
+               exp-field frac52)
+          (if (>= biased 1)
+              (setq exp-field biased
+                    frac52 (- frac-int #x10000000000000)) ; 2^52
+            ;; subnormal
+            (setq exp-field 0
+                  frac52 (ash frac-int (1- biased))))
+          (unibyte-string
+           (logior (ash sign 7) (ash exp-field -4))
+           (logior (ash (logand exp-field 15) 4) (ash frac52 -48))
+           (logand (ash frac52 -40) #xff)
+           (logand (ash frac52 -32) #xff)
+           (logand (ash frac52 -24) #xff)
+           (logand (ash frac52 -16) #xff)
+           (logand (ash frac52 -8) #xff)
+           (logand frac52 #xff))))))))
 
 (defun msgpack-bytes-to-hex-string (bytes)
   "Convert BYTES to a string representation.
@@ -600,18 +630,12 @@ Each byte in BYTES is converted to its two-digit hexadecimal
 representation in the resulting string."
   (mapconcat (lambda (b) (format "%x" b)) bytes ""))
 
-(defun msgpack-hex-string-to-bytes (string)
-  "Convert STRING to BYTES.
-Each pair of characters in STRING is converted to a single byte
-in the result."
-  (mapconcat
-   (lambda (s) (unibyte-string (string-to-number s 16)))
-   (seq-partition string 2)
-   ""))
-
 (defun msgpack-encode-float (f)
-  "Encode float F as MessagePack float."
-  (concat (unibyte-string #xca) (msgpack-float-to-bytes f)))
+  "Encode float F as MessagePack float.
+The marker and precision follow `msgpack-float-type'."
+  (pcase-exhaustive msgpack-float-type
+    ('float32 (concat (unibyte-string #xca) (msgpack-float-to-bytes f)))
+    ('float64 (concat (unibyte-string #xcb) (msgpack-double-to-bytes f)))))
 
 (defun msgpack--encode-count (count fixed-base fixed-max marker16 marker32)
   "Encode COUNT using fixed, 16-bit, or 32-bit MessagePack length prefixes."
@@ -620,20 +644,14 @@ in the result."
     (unibyte-string (logior fixed-base count)))
    ((<= count #xffff)
     (concat (unibyte-string marker16) (msgpack-unsigned-to-bytes count 2)))
-   ((<= count (1- (expt 2 32)))
+   ((<= count (1- msgpack--2^32))
     (concat (unibyte-string marker32) (msgpack-unsigned-to-bytes count 4)))))
 
 (defun msgpack-encode-array (array)
   "Return a MessagePack representation of ARRAY."
-  (with-temp-buffer
-    (set-buffer-multibyte nil)
-    (insert (msgpack--encode-count (length array) #x90 15 #xdc #xdd))
-    (if (vectorp array)
-        (cl-loop for item across array
-                 do (insert (msgpack-encode item)))
-      (dolist (item array)
-        (insert (msgpack-encode item))))
-    (buffer-string)))
+  (apply #'concat
+         (msgpack--encode-count (length array) #x90 15 #xdc #xdd)
+         (mapcar #'msgpack-encode array)))
 
 (defun msgpack-encode-list (list)
   "Encode LIST as MessagePack array or map accordingly."
@@ -644,13 +662,12 @@ in the result."
 
 (defun msgpack-encode-alist (alist)
   "Encode ALIST as MessagePack map."
-  (with-temp-buffer
-    (set-buffer-multibyte nil)
-    (insert (msgpack--encode-count (length alist) #x80 15 #xde #xdf))
-    (cl-loop for (k . v) in alist
-             do (insert (msgpack-encode k))
-                (insert (msgpack-encode v)))
-    (buffer-string)))
+  (apply #'concat
+         (msgpack--encode-count (length alist) #x80 15 #xde #xdf)
+         (cl-mapcan (lambda (pair)
+                      (list (msgpack-encode (car pair))
+                            (msgpack-encode (cdr pair))))
+                    alist)))
 
 ;; `json--plist-to-alist'
 (defun msgpack-plist-to-alist (plist)
@@ -667,15 +684,13 @@ in the result."
   (msgpack-encode-alist (msgpack-plist-to-alist plist)))
 
 (defun msgpack-encode-hash-table (table)
-  "Encode hash TABLE as MessagePack map without first building an alist."
-  (with-temp-buffer
-    (set-buffer-multibyte nil)
-    (insert (msgpack--encode-count (hash-table-count table) #x80 15 #xde #xdf))
+  "Encode hash TABLE as MessagePack map."
+  (let ((parts (list (msgpack--encode-count (hash-table-count table) #x80 15 #xde #xdf))))
     (maphash (lambda (key value)
-               (insert (msgpack-encode key))
-               (insert (msgpack-encode value)))
+               (push (msgpack-encode key) parts)
+               (push (msgpack-encode value) parts))
              table)
-    (buffer-string)))
+    (apply #'concat (nreverse parts))))
 
 (cl-defstruct (msgpack-bin (:constructor nil)
                            (:constructor msgpack-bin-make (string))
@@ -695,12 +710,6 @@ Use it if you need to write MessagePack byte array."
                            (:copier nil))
   "Wrapper forcing PAIRS to encode as a MessagePack map."
   pairs)
-
-(defun msgpack-string-pad-right (s len padding)
-  "If S is shorter than LEN, pad it with PADDING on the right."
-  (if (< (length s) len)
-      (concat s (make-string (- len (length s)) padding))
-    s))
 
 (defun msgpack-encode-ext (ext)
   "Encode EXT as MessagePack ext."
@@ -732,7 +741,6 @@ Use it if you need to write MessagePack byte array."
     ('t (unibyte-string #xc3))
     ;; integer, float
     ((pred integerp) (msgpack-encode-integer obj))
-    ((and (pred floatp) (pred zerop)) (msgpack-encode-integer 0))
     ((pred floatp) (msgpack-encode-float obj))
     ;; string, byte array
     ((pred stringp) (msgpack-encode-string obj))
@@ -775,7 +783,7 @@ MessagePack object is completed."
      (t
       (pcase b
         (#xc0)
-        (#xc1)
+        (#xc1 (error "Never used: #xc1"))
         (#xc2)
         (#xc3)
         (#xcc (msgpack-read-bytes 1))

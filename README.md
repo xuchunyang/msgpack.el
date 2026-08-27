@@ -1,4 +1,5 @@
 # MessagePack Emacs Lisp library
+
 [![Melpa](https://melpa.org/packages/msgpack-badge.svg)](https://melpa.org/#/msgpack)
 
 msgpack.el is an Emacs Lisp library for reading and writing [MessagePack](https://msgpack.org/).
@@ -58,6 +59,11 @@ use `:false-value` to override that per call.
 ### `msgpack-key-type` (defaults to `nil`)
 
 ### `msgpack-bin-type` (defaults to `string`)
+
+### `msgpack-float-type` (defaults to `float32`)
+
+Set to `float64` for lossless float encoding.  `float32` is the
+historical default and truncates to single precision.
 
 ## Requirements
 
